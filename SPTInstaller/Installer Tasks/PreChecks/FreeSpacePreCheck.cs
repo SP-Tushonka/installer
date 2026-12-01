@@ -155,20 +155,16 @@ public class FreeSpacePreCheck : PreCheckBase
                 }
 
                 // Windows keeps the page file, updates and temp files on its own drive and slows down or fails when it runs low.
-                // The reserve is shown but not counted as needed, so it warns instead of blocking.
-                var reserveItem = $"• Kept free for Windows (recommended): {Size(SystemDriveReserve)}";
+                // Only warn when this install uses the system drive; the reserve is not counted as needed, so it warns instead of blocking.
                 var system = drives.Find(drive => SameRoot(drive.Root, systemRoot));
 
-                if (system != null)
+                if (system == null)
                 {
-                    system.Items.Add(reserveItem);
-                }
-                else
-                {
-                    drives.Add(new(systemRoot, "Windows", 0, FreeSpace(systemRoot), [reserveItem]));
+                    return new SpacePlan(drives, shortDrives, long.MaxValue);
                 }
 
-                var systemLeft = FreeSpace(systemRoot) - (system?.Need ?? 0);
+                system.Items.Add($"• Kept free for Windows (recommended): {Size(SystemDriveReserve)}");
+                var systemLeft = system.Free - system.Need;
 
                 return new SpacePlan(drives, shortDrives, systemLeft);
             }
