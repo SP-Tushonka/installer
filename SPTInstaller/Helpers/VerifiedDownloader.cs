@@ -57,8 +57,12 @@ public static class VerifiedDownloader
     private const int VerifyRounds = 3;
     private const int BufferSize = 1024 * 1024;
 
-    // A mirror that accepts the connection but stops sending would otherwise hold a chunk until the 15 minute client timeout
+    // HttpClient's own timeout ends once the headers arrive, so a mirror that stops sending would hold the download forever
     private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(20);
+
+    // A connection that trickles never trips StallTimeout, because every read restarts it
+    private static readonly TimeSpan SlowWindow = TimeSpan.FromSeconds(30);
+    private const int MinimumBytesPerSecond = 16 * 1024;
 
     private static int _preferredRoute;
 
@@ -66,6 +70,103 @@ public static class VerifiedDownloader
     private static readonly SemaphoreSlim Connections = new(Parallelism, Parallelism);
 
     private sealed class ChunkCorruptedException(int index) : Exception($"Chunk {index} kept failing its hash");
+
+    private sealed class MirrorStalledException(string message) : IOException(message);
+
+    private sealed record DownloadAttempt(string Url, int RouteIndex);
+
+    private sealed class AttemptQueue(IReadOnlyList<string> urls, int firstRoute)
+    {
+        private List<DownloadAttempt> _untried = [];
+
+        public DownloadAttempt Next()
+        {
+            if (_untried.Count == 0)
+            {
+                var routeCount = DownloadCacheHelper.Routes.Length;
+
+                _untried = [.. urls.SelectMany(url => Enumerable.Range(0, routeCount)
+                    .Select(offset => new DownloadAttempt(url, (firstRoute + offset) % routeCount)))];
+            }
+
+            var next = _untried[0];
+            _untried.RemoveAt(0);
+
+            return next;
+        }
+
+        public void MoveToBack(string url) => _untried = [.. _untried.OrderBy(attempt => attempt.Url == url)];
+    }
+
+    private sealed class ConnectionGuard(bool allowSlow, CancellationToken cancellationToken) : IDisposable
+    {
+        private readonly CancellationTokenSource _timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+        // Only runs while waiting on the network, so a slow disk doesn't count against the mirror
+        private readonly Stopwatch _waiting = new();
+        private long _received;
+
+        public async Task<HttpResponseMessage> SendAsync(HttpClient client, HttpRequestMessage request)
+        {
+            _timeout.CancelAfter(StallTimeout);
+
+            try
+            {
+                return await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, _timeout.Token);
+            }
+            catch (Exception) when (_timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"no response for {StallTimeout.TotalSeconds} s");
+            }
+            finally
+            {
+                _timeout.CancelAfter(Timeout.InfiniteTimeSpan);
+            }
+        }
+
+        public async Task<int> ReadAsync(Stream body, Memory<byte> buffer)
+        {
+            int read;
+
+            _timeout.CancelAfter(StallTimeout);
+            _waiting.Start();
+
+            try
+            {
+                read = await body.ReadAsync(buffer, _timeout.Token);
+            }
+            catch (Exception) when (_timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                throw new MirrorStalledException($"no data for {StallTimeout.TotalSeconds} s");
+            }
+            finally
+            {
+                _waiting.Stop();
+                _timeout.CancelAfter(Timeout.InfiniteTimeSpan);
+            }
+
+            _received += read;
+
+            if (read == 0 || _waiting.Elapsed < SlowWindow)
+            {
+                return read;
+            }
+
+            var speed = (long)(_received / _waiting.Elapsed.TotalSeconds);
+
+            if (!allowSlow && speed < MinimumBytesPerSecond)
+            {
+                throw new MirrorStalledException($"only {DirectorySizeHelper.SizeSuffix(speed)}/s over {SlowWindow.TotalSeconds} s");
+            }
+
+            _received = 0;
+            _waiting.Reset();
+
+            return read;
+        }
+
+        public void Dispose() => _timeout.Dispose();
+    }
 
     /// <summary>
     /// Reports progress on every byte count and a "3.2 GB of 7.6 GB · 18.4 MB/s · about 4 min left" line at most once a second
@@ -144,7 +245,8 @@ public static class VerifiedDownloader
     }
 
     public static async Task<DownloadResult> DownloadAsync(string fileName, IReadOnlyList<string> urls, DownloadSpec spec,
-        IProgress<double>? progress, Action<string>? status = null, CancellationToken cancellationToken = default)
+        IProgress<double>? progress, Action<string>? status = null, bool allowSlow = true,
+        CancellationToken cancellationToken = default)
     {
         Directory.CreateDirectory(DownloadCacheHelper.DownloadPath);
 
@@ -162,7 +264,7 @@ public static class VerifiedDownloader
         {
             var outcome = spec.IsChunked
                 ? await DownloadChunkedAsync(part, urls, spec, progress, status, cancellationToken)
-                : await DownloadStreamAsync(part, urls, spec, progress, status, cancellationToken);
+                : await DownloadStreamAsync(part, urls, spec, progress, status, allowSlow, cancellationToken);
 
             if (outcome == DownloadOutcome.Corrupted)
             {
@@ -323,28 +425,27 @@ public static class VerifiedDownloader
 
         // Read per chunk, so a mirror chosen mid-download takes over from the next chunk
         var candidates = DownloadSources.Candidates(urls);
-        var firstUrl = candidates.IndexOf(DownloadSources.Pick(candidates));
+        var first = DownloadSources.Pick(candidates);
+        var queue = new AttemptQueue([.. candidates.OrderByDescending(url => url == first)], Volatile.Read(ref _preferredRoute));
 
         for (var attempt = 0;; attempt++)
         {
-            // Every route is tried on a mirror before moving to the next one
-            var url = candidates[(firstUrl + attempt / routes.Length) % candidates.Count];
-            var routeIndex = (Volatile.Read(ref _preferredRoute) + attempt) % routes.Length;
-            var (mode, client) = routes[routeIndex];
+            var next = queue.Next();
+            var url = next.Url;
+            var mode = routes[next.RouteIndex].Name;
             var watch = Stopwatch.StartNew();
             long written = 0;
 
-            using var stall = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-
             await Connections.WaitAsync(cancellationToken);
-            stall.CancelAfter(StallTimeout);
 
             try
             {
+                // The last attempt has no speed limit, otherwise a slow internet connection could never finish
+                using var guard = new ConnectionGuard(attempt == AttemptsPerChunk - 1, cancellationToken);
                 using var request = new HttpRequestMessage(HttpMethod.Get, url);
                 request.Headers.Range = new RangeHeaderValue(start, start + length - 1);
 
-                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stall.Token);
+                using var response = await guard.SendAsync(routes[next.RouteIndex].Client, request);
                 response.EnsureSuccessStatusCode();
 
                 if (response.StatusCode != HttpStatusCode.PartialContent || response.Content.Headers.ContentRange?.From != start)
@@ -352,14 +453,11 @@ public static class VerifiedDownloader
                     throw new HttpRequestException($"{url} did not honour the range request");
                 }
 
-                await using var body = await response.Content.ReadAsStreamAsync(stall.Token);
+                await using var body = await response.Content.ReadAsStreamAsync(cancellationToken);
 
                 while (written < length)
                 {
-                    stall.CancelAfter(StallTimeout);
-
-                    var read = await body.ReadAsync(buffer.AsMemory(0, (int)Math.Min(BufferSize, length - written)),
-                        stall.Token);
+                    var read = await guard.ReadAsync(body, buffer.AsMemory(0, (int)Math.Min(BufferSize, length - written)));
 
                     if (read == 0)
                     {
@@ -375,7 +473,7 @@ public static class VerifiedDownloader
 
                 if (hash.GetHashAndReset().AsSpan().SequenceEqual(spec.ChunkDigests![index]))
                 {
-                    Volatile.Write(ref _preferredRoute, routeIndex);
+                    Volatile.Write(ref _preferredRoute, next.RouteIndex);
                     DownloadSources.Report(url, length, watch.Elapsed);
                     return;
                 }
@@ -391,12 +489,16 @@ public static class VerifiedDownloader
             catch (Exception ex) when (ex is not ChunkCorruptedException && attempt < AttemptsPerChunk - 1
                                        && !cancellationToken.IsCancellationRequested)
             {
-                var reason = stall.IsCancellationRequested ? $"no data for {StallTimeout.TotalSeconds} s" : ex.Message;
-                Log.Warning("Chunk {index} failed ({mode}), retrying: {url} :: {message}", index, mode, url, reason);
+                Log.Warning("Chunk {index} failed ({mode}), retrying: {url} :: {message}", index, mode, url, ex.Message);
                 hash.GetHashAndReset();
                 count(-written);
                 DownloadSources.Received(url, -written);
                 DownloadSources.Failed(url);
+
+                if (ex is MirrorStalledException)
+                {
+                    queue.MoveToBack(url);
+                }
             }
             finally
             {
@@ -409,18 +511,21 @@ public static class VerifiedDownloader
     }
 
     private static async Task<DownloadOutcome> DownloadStreamAsync(FileInfo part, IReadOnlyList<string> urls,
-        DownloadSpec spec, IProgress<double>? progress, Action<string>? status, CancellationToken cancellationToken)
+        DownloadSpec spec, IProgress<double>? progress, Action<string>? status, bool allowSlow,
+        CancellationToken cancellationToken)
     {
         var routes = DownloadCacheHelper.Routes;
         var candidates = DownloadSources.Candidates(urls);
         var first = DownloadSources.Pick(candidates);
-        var attempts = candidates.OrderByDescending(url => url == first)
-            .SelectMany(url => routes.Select(route => (Url: url, route.Name, route.Client))).ToList();
+        var queue = new AttemptQueue([.. candidates.OrderByDescending(url => url == first)], 0);
+        var attempts = candidates.Count * routes.Length;
         var buffer = new byte[BufferSize];
 
-        for (var attempt = 0; attempt < attempts.Count; attempt++)
+        for (var attempt = 0; attempt < attempts; attempt++)
         {
-            var (url, mode, client) = attempts[attempt];
+            var next = queue.Next();
+            var url = next.Url;
+            var mode = routes[next.RouteIndex].Name;
 
             await Connections.WaitAsync(cancellationToken);
 
@@ -444,7 +549,9 @@ public static class VerifiedDownloader
                     request.Headers.Range = new RangeHeaderValue(file.Length, null);
                 }
 
-                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                // The last attempt has no speed limit, otherwise a slow internet connection could never finish
+                using var guard = new ConnectionGuard(allowSlow && attempt == attempts - 1, cancellationToken);
+                using var response = await guard.SendAsync(routes[next.RouteIndex].Client, request);
 
                 if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
                 {
@@ -474,7 +581,7 @@ public static class VerifiedDownloader
 
                 await using var body = await response.Content.ReadAsStreamAsync(cancellationToken);
 
-                while ((read = await body.ReadAsync(buffer, cancellationToken)) > 0)
+                while ((read = await guard.ReadAsync(body, buffer)) > 0)
                 {
                     hash.AppendData(buffer, 0, read);
                     await file.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
@@ -496,10 +603,15 @@ public static class VerifiedDownloader
                 Log.Error("{name} failed verification ({mode}): {url}", part.Name, mode, url);
                 return DownloadOutcome.Corrupted;
             }
-            catch (Exception ex) when (attempt < attempts.Count - 1 && !cancellationToken.IsCancellationRequested)
+            catch (Exception ex) when (attempt < attempts - 1 && !cancellationToken.IsCancellationRequested)
             {
-                Log.Warning("Download failed ({mode}), resuming over the next route: {message}", mode, ex.Message);
+                Log.Warning("Download failed ({mode}), resuming: {url} :: {message}", mode, url, ex.Message);
                 DownloadSources.Failed(url);
+
+                if (ex is MirrorStalledException)
+                {
+                    queue.MoveToBack(url);
+                }
             }
             finally
             {

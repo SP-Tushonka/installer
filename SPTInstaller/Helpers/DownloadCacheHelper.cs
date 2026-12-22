@@ -531,9 +531,10 @@ public static class DownloadCacheHelper
     /// <param name="spec">The hashes the file must match</param>
     /// <param name="progress">A provider for progress updates</param>
     /// <param name="status">Receives what the download is doing, for the status line</param>
+    /// <param name="allowSlow">Whether the last attempt at a file without chunk hashes may be slow. False when the caller has another mirror to try</param>
     public static async Task<DownloadResult> GetOrDownloadFileAsync(string fileName, IReadOnlyList<string> targetLinks,
         DownloadSpec spec, IProgress<double> progress, Action<string>? status = null,
-        CancellationToken cancellationToken = default)
+        bool allowSlow = true, CancellationToken cancellationToken = default)
     {
         if (CheckCacheHash(fileName, spec, out var cacheFile))
         {
@@ -541,6 +542,6 @@ public static class DownloadCacheHelper
         }
 
         Log.Information($"Downloading File: {targetLinks[0]}");
-        return await VerifiedDownloader.DownloadAsync(fileName, targetLinks, spec, progress, status, cancellationToken);
+        return await VerifiedDownloader.DownloadAsync(fileName, targetLinks, spec, progress, status, allowSlow, cancellationToken);
     }
 }

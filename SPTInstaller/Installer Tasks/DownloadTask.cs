@@ -194,14 +194,15 @@ public class DownloadTask : InstallerTaskBase
         }
 
         // The release is a single download, so it comes from the chosen mirror or the one the patches found fastest
-        var mirrors = DownloadSources.Order(reachable, mirror => mirror.DownloadUrl);
+        var mirrors = DownloadSources.Order(reachable, mirror => mirror.DownloadUrl).ToList();
 
         foreach (var mirror in mirrors)
         {
             SetStatus("Downloading", mirror.DownloadUrl, progressStyle: ProgressStyle.Indeterminate);
 
             var download = await DownloadCacheHelper.GetOrDownloadFileAsync("SPT", [mirror.DownloadUrl],
-                DownloadSpec.From(mirror.Sha256, mirror.Hash), progress, status => SetStatus(null, status, noLog: true));
+                DownloadSpec.From(mirror.Sha256, mirror.Hash), progress, status => SetStatus(null, status, noLog: true),
+                allowSlow: mirror == mirrors[^1]);
 
             if (download.Outcome == DownloadOutcome.Downloaded)
             {
